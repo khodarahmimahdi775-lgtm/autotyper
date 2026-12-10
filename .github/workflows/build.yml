@@ -86,7 +86,7 @@ jobs:
           cat > src/main/res/xml/accessibility_config.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityEventTypes="typeViewTextChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
               android:accessibilityFlags="flagRetrieveInteractiveWindows|flagRequestFilterKeyEvents|flagIncludeNotImportantViews"
               android:canRetrieveWindowContent="true"
@@ -124,6 +124,9 @@ jobs:
               private volatile int gen = 0;
               private final Random rnd = new Random();
               private final Handler ui = new Handler(Looper.getMainLooper());
+              private volatile String armedText = null;
+              private volatile int armedCps = 6;
+              private volatile long ownSpaceAt = 0;
 
               @Override protected void onServiceConnected() { instance = this; }
 
@@ -133,7 +136,26 @@ jobs:
                   return super.onUnbind(i);
               }
 
-              @Override public void onAccessibilityEvent(AccessibilityEvent e) {}
+              @Override public void onAccessibilityEvent(AccessibilityEvent e) {
+                  if (e.getEventType() != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return;
+                  CharSequence pkg = e.getPackageName();
+                  if (pkg != null && pkg.toString().equals("com.autotyper")) return;
+                  if (e.getAddedCount() != 1 || e.getRemovedCount() != 0) return;
+                  List<CharSequence> tl = e.getText();
+                  if (tl == null || tl.isEmpty()) return;
+                  CharSequence t = tl.get(0);
+                  int idx = e.getFromIndex();
+                  if (t == null || idx < 0 || idx >= t.length() || t.charAt(idx) != ' ') return;
+                  if (System.currentTimeMillis() - ownSpaceAt < 500) return;
+                  if (running) {
+                      running = false;
+                      toast("متوقف شد");
+                  } else if (armedText != null) {
+                      String tx = armedText;
+                      armedText = null;
+                      startTyping(tx, armedCps);
+                  }
+              }
 
               @Override public void onInterrupt() { running = false; }
 
@@ -146,6 +168,13 @@ jobs:
                       return true;
                   }
                   return false;
+              }
+
+              void arm(String text, int cps) {
+                  running = false;
+                  gen++;
+                  armedText = text;
+                  armedCps = cps;
               }
 
               void startTyping(final String text, final int cps) {
@@ -162,12 +191,14 @@ jobs:
                       running = false;
                       return;
                   }
+                  try { Thread.sleep(400); } catch (InterruptedException ex) {}
                   int i = 0, missed = 0;
                   while (i < text.length() && running && gen == my) {
                       int cp = text.codePointAt(i);
                       i += Character.charCount(cp);
                       String ch = new String(Character.toChars(cp));
                       if (ch.equals("\n") || ch.equals("\r")) ch = " ";
+                      if (ch.equals(" ")) ownSpaceAt = System.currentTimeMillis();
                       Rect r = findKey(ch);
                       if (r != null) {
                           tap(r);
@@ -338,7 +369,7 @@ jobs:
                   root.addView(sb);
 
                   Button b2 = new Button(this);
-                  b2.setText("۲) شروع تایپ");
+                  b2.setText("۲) آماده‌سازی تایپ");
                   b2.setOnClickListener(new View.OnClickListener() {
                       public void onClick(View v) {
                           if (TypeService.instance == null) {
@@ -347,22 +378,17 @@ jobs:
                           }
                           final String text = et.getText().toString();
                           if (text.isEmpty()) return;
-                          final int cps = sb.getProgress() + 1;
+                          TypeService.instance.arm(text, sb.getProgress() + 1);
                           Toast.makeText(MainActivity.this,
-                                  "۸ ثانیه وقت داری بری برنامه مقصد و روی کادر متن بزنی تا کیبورد بیاد",
+                                  "آماده شد. برو برنامه مقصد، کیبورد رو باز کن و دکمه فاصله رو بزن. برای توقف دوباره فاصله رو بزن",
                                   Toast.LENGTH_LONG).show();
-                          new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                              public void run() {
-                                  if (TypeService.instance != null) TypeService.instance.startTyping(text, cps);
-                              }
-                          }, 8000);
                       }
                   });
                   root.addView(b2);
 
                   TextView tip = new TextView(this);
                   tip.setPadding(0, 30, 0, 0);
-                  tip.setText("برای توقف وسط تایپ: دکمه کم‌کردن صدا رو بزن.");
+                  tip.setText("شروع و توقف: دکمه فاصله کیبورد در برنامه مقصد. (دکمه کم‌کردن صدا هم متوقف می‌کنه)");
                   root.addView(tip);
 
                   sv.addView(root);
@@ -377,3 +403,4 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "v${{ github.run_number }}" build/outputs/apk/debug/*.apk --title "AutoTyper v${{ github.run_number }}" --notes "APK"
+          
