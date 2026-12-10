@@ -1,0 +1,379 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+      - name: Create project files
+        run: |
+          mkdir -p src/main/java/com/autotyper src/main/res/xml src/main/res/values
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "AutoTyper"
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.2.2' }
+          android {
+              namespace 'com.autotyper'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.autotyper"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="AutoTyper" android:theme="@android:style/Theme.Material.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".TypeService"
+                      android:exported="true"
+                      android:label="AutoTyper"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="desc">لمس خودکار حروف کیبورد برای تایپ متن</string>
+          </resources>
+          EOF
+
+          cat > src/main/res/xml/accessibility_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagRetrieveInteractiveWindows|flagRequestFilterKeyEvents|flagIncludeNotImportantViews"
+              android:canRetrieveWindowContent="true"
+              android:canPerformGestures="true"
+              android:canRequestFilterKeyEvents="true"
+              android:notificationTimeout="100"
+              android:description="@string/desc" />
+          EOF
+
+          cat > src/main/java/com/autotyper/TypeService.java <<'EOF'
+          package com.autotyper;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.content.Intent;
+          import android.graphics.Path;
+          import android.graphics.Rect;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.KeyEvent;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          import android.view.accessibility.AccessibilityWindowInfo;
+          import android.widget.Toast;
+          import java.util.List;
+          import java.util.Random;
+          import java.util.concurrent.CountDownLatch;
+          import java.util.concurrent.TimeUnit;
+
+          public class TypeService extends AccessibilityService {
+              static volatile TypeService instance;
+              private volatile boolean running = false;
+              private volatile int gen = 0;
+              private final Random rnd = new Random();
+              private final Handler ui = new Handler(Looper.getMainLooper());
+
+              @Override protected void onServiceConnected() { instance = this; }
+
+              @Override public boolean onUnbind(Intent i) {
+                  running = false;
+                  instance = null;
+                  return super.onUnbind(i);
+              }
+
+              @Override public void onAccessibilityEvent(AccessibilityEvent e) {}
+
+              @Override public void onInterrupt() { running = false; }
+
+              @Override protected boolean onKeyEvent(KeyEvent ev) {
+                  if (running && ev.getKeyCode() == KeyEvent.KEYCODE_VOLUME_DOWN) {
+                      if (ev.getAction() == KeyEvent.ACTION_DOWN) {
+                          running = false;
+                          toast("متوقف شد");
+                      }
+                      return true;
+                  }
+                  return false;
+              }
+
+              void startTyping(final String text, final int cps) {
+                  final int my = ++gen;
+                  running = true;
+                  new Thread(new Runnable() {
+                      public void run() { typeAll(text, cps, my); }
+                  }).start();
+              }
+
+              private void typeAll(String text, int cps, int my) {
+                  if (findKeyboardRoot() == null) {
+                      toast("کیبورد باز نیست. روی کادر متن بزن تا کیبورد بیاد");
+                      running = false;
+                      return;
+                  }
+                  int i = 0, missed = 0;
+                  while (i < text.length() && running && gen == my) {
+                      int cp = text.codePointAt(i);
+                      i += Character.charCount(cp);
+                      String ch = new String(Character.toChars(cp));
+                      if (ch.equals("\n") || ch.equals("\r")) ch = " ";
+                      Rect r = findKey(ch);
+                      if (r != null) {
+                          tap(r);
+                      } else {
+                          appendText(ch);
+                          missed++;
+                      }
+                      sleepHuman(cps);
+                  }
+                  if (running && gen == my) {
+                      running = false;
+                      toast(missed == 0 ? "تمام شد" : "تمام شد؛ " + missed + " حرف از کیبورد پیدا نشد");
+                  }
+              }
+
+              private AccessibilityNodeInfo findKeyboardRoot() {
+                  List<AccessibilityWindowInfo> ws = getWindows();
+                  if (ws == null) return null;
+                  for (AccessibilityWindowInfo w : ws) {
+                      if (w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                          AccessibilityNodeInfo r = w.getRoot();
+                          if (r != null) return r;
+                      }
+                  }
+                  return null;
+              }
+
+              private Rect findKey(String ch) {
+                  AccessibilityNodeInfo root = findKeyboardRoot();
+                  if (root == null) return null;
+                  return search(root, ch);
+              }
+
+              private Rect search(AccessibilityNodeInfo n, String ch) {
+                  if (n == null) return null;
+                  if (n.isVisibleToUser() && matches(n, ch)) {
+                      Rect r = new Rect();
+                      n.getBoundsInScreen(r);
+                      if (r.width() > 0 && r.height() > 0) return r;
+                  }
+                  for (int k = 0; k < n.getChildCount(); k++) {
+                      Rect r = search(n.getChild(k), ch);
+                      if (r != null) return r;
+                  }
+                  return null;
+              }
+
+              private boolean matches(AccessibilityNodeInfo n, String ch) {
+                  String t = norm(n.getText());
+                  String d = norm(n.getContentDescription());
+                  if (ch.equals(" ")) {
+                      return t.equals("space") || d.equals("space") || d.equals("space key")
+                              || t.contains("فاصله") || d.contains("فاصله");
+                  }
+                  String c = norm(ch);
+                  if (c.isEmpty()) return false;
+                  return t.equals(c) || d.equals(c);
+              }
+
+              private String norm(CharSequence s) {
+                  if (s == null) return "";
+                  return s.toString().trim().toLowerCase()
+                          .replace('ي', 'ی').replace('ك', 'ک').replace("\u200c", "");
+              }
+
+              private void tap(Rect b) {
+                  float x = b.left + b.width() * (0.25f + 0.5f * rnd.nextFloat());
+                  float y = b.top + b.height() * (0.25f + 0.5f * rnd.nextFloat());
+                  Path p = new Path();
+                  p.moveTo(x, y);
+                  long dur = 40 + rnd.nextInt(60);
+                  GestureDescription g = new GestureDescription.Builder()
+                          .addStroke(new GestureDescription.StrokeDescription(p, 0, dur)).build();
+                  final CountDownLatch l = new CountDownLatch(1);
+                  boolean ok = dispatchGesture(g, new GestureResultCallback() {
+                      @Override public void onCompleted(GestureDescription d) { l.countDown(); }
+                      @Override public void onCancelled(GestureDescription d) { l.countDown(); }
+                  }, ui);
+                  if (ok) {
+                      try { l.await(1, TimeUnit.SECONDS); } catch (InterruptedException e) {}
+                  }
+              }
+
+              private void sleepHuman(int cps) {
+                  double base = 1000.0 / Math.max(1, cps);
+                  double d = base * (0.6 + rnd.nextDouble() * 0.8);
+                  if (rnd.nextInt(20) == 0) d += 150 + rnd.nextInt(250);
+                  try { Thread.sleep((long) d); } catch (InterruptedException e) {}
+              }
+
+              private void appendText(String ch) {
+                  AccessibilityNodeInfo f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                  if (f == null) return;
+                  CharSequence cur = f.getText();
+                  if (Build.VERSION.SDK_INT >= 26 && f.isShowingHintText()) cur = null;
+                  String s = (cur == null ? "" : cur.toString()) + ch;
+                  Bundle b = new Bundle();
+                  b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, s);
+                  f.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
+              }
+
+              private void toast(final String m) {
+                  ui.post(new Runnable() {
+                      public void run() { Toast.makeText(TypeService.this, m, Toast.LENGTH_LONG).show(); }
+                  });
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/autotyper/MainActivity.java <<'EOF'
+          package com.autotyper;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.SeekBar;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  ScrollView sv = new ScrollView(this);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(40, 40, 40, 40);
+                  root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+
+                  Button b1 = new Button(this);
+                  b1.setText("۱) روشن کردن سرویس (فقط یک بار)");
+                  b1.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                      }
+                  });
+                  root.addView(b1);
+
+                  final EditText et = new EditText(this);
+                  et.setHint("متن رو اینجا بنویس");
+                  et.setMinLines(6);
+                  et.setGravity(Gravity.TOP | Gravity.START);
+                  root.addView(et);
+
+                  final TextView lbl = new TextView(this);
+                  lbl.setPadding(0, 30, 0, 0);
+                  root.addView(lbl);
+
+                  final SeekBar sb = new SeekBar(this);
+                  sb.setMax(19);
+                  sb.setProgress(5);
+                  lbl.setText("سرعت: 6 حرف در ثانیه");
+                  sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar s, int p, boolean u) {
+                          lbl.setText("سرعت: " + (p + 1) + " حرف در ثانیه");
+                      }
+                      public void onStartTrackingTouch(SeekBar s) {}
+                      public void onStopTrackingTouch(SeekBar s) {}
+                  });
+                  root.addView(sb);
+
+                  Button b2 = new Button(this);
+                  b2.setText("۲) شروع تایپ");
+                  b2.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          if (TypeService.instance == null) {
+                              Toast.makeText(MainActivity.this, "اول سرویس رو روشن کن (دکمه ۱)", Toast.LENGTH_LONG).show();
+                              return;
+                          }
+                          final String text = et.getText().toString();
+                          if (text.isEmpty()) return;
+                          final int cps = sb.getProgress() + 1;
+                          Toast.makeText(MainActivity.this,
+                                  "۸ ثانیه وقت داری بری برنامه مقصد و روی کادر متن بزنی تا کیبورد بیاد",
+                                  Toast.LENGTH_LONG).show();
+                          new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                              public void run() {
+                                  if (TypeService.instance != null) TypeService.instance.startTyping(text, cps);
+                              }
+                          }, 8000);
+                      }
+                  });
+                  root.addView(b2);
+
+                  TextView tip = new TextView(this);
+                  tip.setPadding(0, 30, 0, 0);
+                  tip.setText("برای توقف وسط تایپ: دکمه کم‌کردن صدا رو بزن.");
+                  root.addView(tip);
+
+                  sv.addView(root);
+                  setContentView(sv);
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "v${{ github.run_number }}" build/outputs/apk/debug/*.apk --title "AutoTyper v${{ github.run_number }}" --notes "APK"
