@@ -1,577 +1,363 @@
-name: Build APK
-on:
-  workflow_dispatch:
-  push:
-    branches: [main]
-permissions:
-  contents: write
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: gradle/actions/setup-gradle@v3
-        with:
-          gradle-version: '8.5'
-      - name: Create project files
-        run: |
-          mkdir -p src/main/java/com/autotyper src/main/res/xml src/main/res/values
+package com.autotyper;
 
-          cat > settings.gradle <<'EOF'
-          pluginManagement {
-              repositories { google(); mavenCentral(); gradlePluginPortal() }
-          }
-          dependencyResolutionManagement {
-              repositories { google(); mavenCentral() }
-          }
-          rootProject.name = "AutoTyper"
-          EOF
+import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
+import android.content.Intent;
+import android.graphics.Path;
+import android.graphics.Rect;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.KeyEvent;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+import android.widget.Toast;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
-          cat > build.gradle <<'EOF'
-          plugins { id 'com.android.application' version '8.2.2' }
-          android {
-              namespace 'com.autotyper'
-              compileSdk 34
-              defaultConfig {
-                  applicationId "com.autotyper"
-                  minSdk 24
-                  targetSdk 34
-                  versionCode 1
-                  versionName "1.0"
-              }
-              compileOptions {
-                  sourceCompatibility JavaVersion.VERSION_17
-                  targetCompatibility JavaVersion.VERSION_17
-              }
-          }
-          EOF
+public class TypeService extends AccessibilityService {
+    static volatile TypeService instance;
+    private volatile boolean running = false;
+    private volatile int gen = 0;
+    private final Random rnd = new Random();
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private volatile String armedText = null;
+    private volatile int armedCps = 6;
+    private volatile int spaceSeen = 0;
+    private Rect kbBounds = null;
+    private volatile long ignoreUntil = 0;
+    private final Map<String, Rect> keys = new HashMap<String, Rect>();
 
-          cat > src/main/AndroidManifest.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <application android:label="AutoTyper" android:theme="@android:style/Theme.Material.Light">
-                  <activity android:name=".MainActivity" android:exported="true">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                  </activity>
-                  <service
-                      android:name=".TypeService"
-                      android:exported="true"
-                      android:label="AutoTyper"
-                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-                      <intent-filter>
-                          <action android:name="android.accessibilityservice.AccessibilityService" />
-                      </intent-filter>
-                      <meta-data
-                          android:name="android.accessibilityservice"
-                          android:resource="@xml/accessibility_config" />
-                  </service>
-              </application>
-          </manifest>
-          EOF
+    @Override protected void onServiceConnected() { instance = this; }
 
-          cat > src/main/res/values/strings.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <string name="desc">لمس خودکار حروف کیبورد برای تایپ متن</string>
-          </resources>
-          EOF
+    @Override public boolean onUnbind(Intent i) {
+        running = false;
+        instance = null;
+        return super.onUnbind(i);
+    }
 
-          cat > src/main/res/xml/accessibility_config.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-              android:accessibilityEventTypes="typeViewTextChanged"
-              android:accessibilityFeedbackType="feedbackGeneric"
-              android:accessibilityFlags="flagRetrieveInteractiveWindows|flagRequestFilterKeyEvents|flagIncludeNotImportantViews"
-              android:canRetrieveWindowContent="true"
-              android:canPerformGestures="true"
-              android:canRequestFilterKeyEvents="true"
-              android:notificationTimeout="100"
-              android:description="@string/desc" />
-          EOF
+    @Override public void onAccessibilityEvent(AccessibilityEvent e) {
+        if (e.getEventType() != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return;
+        CharSequence pkg = e.getPackageName();
+        if (pkg != null && pkg.toString().equals("com.autotyper")) return;
+        if (e.getAddedCount() != 1 || e.getRemovedCount() != 0) return;
+        List<CharSequence> tl = e.getText();
+        if (tl == null || tl.isEmpty()) return;
+        CharSequence t = tl.get(0);
+        int idx = e.getFromIndex();
+        if (t == null || idx < 0 || idx >= t.length() || t.charAt(idx) != ' ') return;
+        if (System.currentTimeMillis() < ignoreUntil) return;
+        if (running) {
+            spaceSeen++;
+        } else if (armedText != null) {
+            String tx = armedText;
+            armedText = null;
+            startTyping(tx, armedCps);
+        }
+    }
 
-          cat > src/main/java/com/autotyper/TypeService.java <<'EOF'
-          package com.autotyper;
+    @Override public void onInterrupt() { running = false; }
 
-          import android.accessibilityservice.AccessibilityService;
-          import android.accessibilityservice.GestureDescription;
-          import android.content.Intent;
-          import android.graphics.Path;
-          import android.graphics.Rect;
-          import android.os.Build;
-          import android.os.Bundle;
-          import android.os.Handler;
-          import android.os.Looper;
-          import android.view.KeyEvent;
-          import android.view.accessibility.AccessibilityEvent;
-          import android.view.accessibility.AccessibilityNodeInfo;
-          import android.view.accessibility.AccessibilityWindowInfo;
-          import android.widget.Toast;
-          import java.util.ArrayList;
-          import java.util.HashMap;
-          import java.util.List;
-          import java.util.Map;
-          import java.util.Random;
-          import java.util.concurrent.CountDownLatch;
-          import java.util.concurrent.TimeUnit;
+    @Override protected boolean onKeyEvent(KeyEvent ev) {
+        if (running && ev.getKeyCode() == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (ev.getAction() == KeyEvent.ACTION_DOWN) {
+                running = false;
+                toast("متوقف شد");
+            }
+            return true;
+        }
+        return false;
+    }
 
-          public class TypeService extends AccessibilityService {
-              static volatile TypeService instance;
-              private volatile boolean running = false;
-              private volatile int gen = 0;
-              private final Random rnd = new Random();
-              private final Handler ui = new Handler(Looper.getMainLooper());
-              private volatile String armedText = null;
-              private volatile int armedCps = 6;
-              private volatile long ownSpaceAt = 0;
-              private volatile int spaceSeen = 0;
-              private Rect kbBounds = null;
-              private volatile long ignoreUntil = 0;
-              private final Map<String, Rect> keys = new HashMap<String, Rect>();
+    void arm(String text, int cps) {
+        running = false;
+        gen++;
+        armedText = text;
+        armedCps = cps;
+    }
 
-              @Override protected void onServiceConnected() { instance = this; }
+    void startTyping(final String text, final int cps) {
+        final int my = ++gen;
+        ignoreUntil = System.currentTimeMillis() + 600;
+        running = true;
+        new Thread(new Runnable() {
+            public void run() { typeAll(text, cps, my); }
+        }).start();
+    }
 
-              @Override public boolean onUnbind(Intent i) {
-                  running = false;
-                  instance = null;
-                  return super.onUnbind(i);
-              }
+    private void typeAll(String text, int cps, int my) {
+        if (findKeyboardRoot() == null) {
+            toast("کیبورد باز نیست. روی کادر متن بزن تا کیبورد بیاد");
+            running = false;
+            return;
+        }
+        sleepMs(400);
+        buildKeys();
+        String base = fieldText();
+        StringBuilder exp = base == null ? null : new StringBuilder(base);
+        int maxStrokes = Math.min(12, GestureDescription.getMaxStrokeCount());
+        int i = 0, missed = 0;
+        while (i < text.length() && running && gen == my) {
+            Rect nb = keyboardBounds();
+            if (nb == null) {
+                running = false;
+                toast("کیبورد بسته شد؛ تایپ متوقف شد");
+                break;
+            }
+            if (!nb.equals(kbBounds)) buildKeys();
+            GestureDescription.Builder gb = new GestureDescription.Builder();
+            int count = 0, planned = 0;
+            long t = 0;
+            boolean rebuilt = false;
+            String sampleCh = null;
+            Rect sampleRect = null;
+            while (i < text.length() && count < maxStrokes && t < 1200) {
+                int cp = text.codePointAt(i);
+                i += Character.charCount(cp);
+                String ch = new String(Character.toChars(cp));
+                if (ch.equals("\r")) continue;
+                if (exp != null) exp.append(ch);
+                Rect r = lookup(ch);
+                if (r == null && !rebuilt) {
+                    buildKeys();
+                    rebuilt = true;
+                    r = lookup(ch);
+                }
+                double interval = (1000.0 / Math.max(1, cps)) * (0.6 + rnd.nextDouble() * 0.8);
+                if (rnd.nextInt(20) == 0) interval += 150 + rnd.nextInt(250);
+                if (interval < 50.0) interval = 50.0;
+                if (r == null) {
+                    missed++;
+                } else {
+                    float fx = ch.equals(" ") ? (0.35f + 0.3f * rnd.nextFloat()) : (0.25f + 0.5f * rnd.nextFloat());
+                    float x = r.left + r.width() * fx;
+                    float y = r.top + r.height() * (0.25f + 0.5f * rnd.nextFloat());
+                    Path p = new Path();
+                    p.moveTo(x, y);
+                    long dur = Math.max(15L, Math.min(25L + rnd.nextInt(30), (long) (interval * 0.7)));
+                    if (!ch.equals(" ") && !ch.equals("\n")) {
+                        sampleCh = ch;
+                        sampleRect = r;
+                    }
+                    gb.addStroke(new GestureDescription.StrokeDescription(p, t, dur));
+                    count++;
+                    if (ch.equals(" ")) planned++;
+                }
+                t += (long) interval;
+            }
+            spaceSeen = 0;
+            long startAt = System.currentTimeMillis();
+            if (count > 0) {
+                final CountDownLatch l = new CountDownLatch(1);
+                boolean ok = dispatchGesture(gb.build(), new GestureResultCallback() {
+                    @Override public void onCompleted(GestureDescription d) { l.countDown(); }
+                    @Override public void onCancelled(GestureDescription d) { l.countDown(); }
+                }, ui);
+                if (ok) {
+                    try { l.await(t + 2000, TimeUnit.MILLISECONDS); } catch (InterruptedException e) {}
+                }
+            } else {
+                sleepMs(t);
+            }
+            sleepMs(120);
+            if (!running || gen != my) break;
+            if (spaceSeen > planned) {
+                running = false;
+                toast("متوقف شد");
+                break;
+            }
+            if (exp != null) {
+                String want = exp.toString();
+                String after = fieldText();
+                for (int w = 0; w < 5 && after != null && !after.equals(want) && running && gen == my; w++) {
+                    sleepMs(80);
+                    after = fieldText();
+                }
+                if (after != null && !after.equals(want)) {
+                    ignoreUntil = System.currentTimeMillis() + 400;
+                    setFieldText(want);
+                }
+            }
+            if (sampleCh != null && !layoutOk(sampleCh, sampleRect)) {
+                buildKeys();
+                recover(sampleCh);
+            }
+            long left = t - (System.currentTimeMillis() - startAt);
+            if (left > 0) sleepMs(left);
+        }
+        if (running && gen == my) {
+            running = false;
+            toast(missed == 0 ? "تمام شد" : "تمام شد؛ " + missed + " حرف از کیبورد پیدا نشد");
+        }
+    }
 
-              @Override public void onAccessibilityEvent(AccessibilityEvent e) {
-                  if (e.getEventType() != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return;
-                  CharSequence pkg = e.getPackageName();
-                  if (pkg != null && pkg.toString().equals("com.autotyper")) return;
-                  if (e.getAddedCount() != 1 || e.getRemovedCount() != 0) return;
-                  List<CharSequence> tl = e.getText();
-                  if (tl == null || tl.isEmpty()) return;
-                  CharSequence t = tl.get(0);
-                  int idx = e.getFromIndex();
-                  if (t == null || idx < 0 || idx >= t.length() || t.charAt(idx) != ' ') return;
-                  if (System.currentTimeMillis() < ignoreUntil) return;
-                  if (running) {
-                      spaceSeen++;
-                  } else if (armedText != null) {
-                      String tx = armedText;
-                      armedText = null;
-                      startTyping(tx, armedCps);
-                  }
-              }
+    private boolean layoutOk(String ch, Rect expected) {
+        AccessibilityNodeInfo root = findKeyboardRoot();
+        if (root == null) return false;
+        List<AccessibilityNodeInfo> l = root.findAccessibilityNodeInfosByText(ch);
+        if (l == null) return false;
+        for (AccessibilityNodeInfo n : l) {
+            Rect b = new Rect();
+            n.getBoundsInScreen(b);
+            if (b.equals(expected)) return true;
+        }
+        return false;
+    }
 
-              @Override public void onInterrupt() { running = false; }
+    private void recover(String ch) {
+        for (int k = 0; k < 2 && lookup(ch) == null; k++) {
+            Rect g = keys.get("globe");
+            if (g == null) return;
+            tap(g);
+            sleepMs(400);
+            buildKeys();
+        }
+    }
 
-              @Override protected boolean onKeyEvent(KeyEvent ev) {
-                  if (running && ev.getKeyCode() == KeyEvent.KEYCODE_VOLUME_DOWN) {
-                      if (ev.getAction() == KeyEvent.ACTION_DOWN) {
-                          running = false;
-                          toast("متوقف شد");
-                      }
-                      return true;
-                  }
-                  return false;
-              }
+    private Rect keyboardBounds() {
+        List<AccessibilityWindowInfo> ws = getWindows();
+        if (ws == null) return null;
+        Rect best = null;
+        long bestArea = -1;
+        for (AccessibilityWindowInfo w : ws) {
+            if (w.getType() != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
+            Rect wb = new Rect();
+            w.getBoundsInScreen(wb);
+            long a = (long) wb.width() * wb.height();
+            if (a > bestArea) {
+                best = wb;
+                bestArea = a;
+            }
+        }
+        return best;
+    }
 
-              void arm(String text, int cps) {
-                  running = false;
-                  gen++;
-                  armedText = text;
-                  armedCps = cps;
-              }
+    private void buildKeys() {
+        keys.clear();
+        kbBounds = keyboardBounds();
+        AccessibilityNodeInfo root = findKeyboardRoot();
+        if (root != null) collect(root);
+    }
 
-              void startTyping(final String text, final int cps) {
-                  final int my = ++gen;
-                  ignoreUntil = System.currentTimeMillis() + 600;
-                  running = true;
-                  new Thread(new Runnable() {
-                      public void run() { typeAll(text, cps, my); }
-                  }).start();
-              }
+    private void collect(AccessibilityNodeInfo n) {
+        if (n == null) return;
+        if (n.isVisibleToUser()) {
+            Rect r = new Rect();
+            n.getBoundsInScreen(r);
+            if (r.width() > 0 && r.height() > 0) {
+                String t = norm(n.getText());
+                String d = norm(n.getContentDescription());
+                if (t.equals("space") || d.equals("space") || d.equals("space key")
+                        || t.contains("فاصله") || d.contains("فاصله")) {
+                    put(" ", r);
+                }
+                if (isEnterName(t) || isEnterName(d)) put("\n", r);
+                if (d.contains("language") || d.contains("زبان") || d.contains("globe")
+                        || d.contains("switch keyboard") || d.contains("next keyboard")) {
+                    put("globe", r);
+                }
+                int maxW = getResources().getDisplayMetrics().widthPixels / 3;
+                if (r.width() <= maxW) {
+                    if (t.codePointCount(0, t.length()) == 1) put(t, r);
+                    if (d.codePointCount(0, d.length()) == 1) put(d, r);
+                }
+            }
+        }
+        for (int k = 0; k < n.getChildCount(); k++) collect(n.getChild(k));
+    }
 
-              private void typeAll(String text, int cps, int my) {
-                  if (findKeyboardRoot() == null) {
-                      toast("کیبورد باز نیست. روی کادر متن بزن تا کیبورد بیاد");
-                      running = false;
-                      return;
-                  }
-                  sleepMs(400);
-                  buildKeys();
-                  String base = fieldText();
-                  StringBuilder exp = base == null ? null : new StringBuilder(base);
-                  int maxStrokes = Math.min(12, GestureDescription.getMaxStrokeCount());
-                  int i = 0, missed = 0;
-                  while (i < text.length() && running && gen == my) {
-                      Rect nb = keyboardBounds();
-                      if (nb == null) {
-                          running = false;
-                          toast("کیبورد بسته شد؛ تایپ متوقف شد");
-                          break;
-                      }
-                      if (!nb.equals(kbBounds)) buildKeys();
-                      GestureDescription.Builder gb = new GestureDescription.Builder();
-                      int count = 0, planned = 0;
-                      long t = 0;
-                      boolean rebuilt = false;
-                      while (i < text.length() && count < maxStrokes && t < 1200) {
-                          int cp = text.codePointAt(i);
-                          i += Character.charCount(cp);
-                          String ch = new String(Character.toChars(cp));
-                          if (ch.equals("\r")) continue;
-                          if (exp != null) exp.append(ch);
-                          Rect r = lookup(ch);
-                          if (r == null && !rebuilt) {
-                              buildKeys();
-                              rebuilt = true;
-                              r = lookup(ch);
-                          }
-                          double interval = (1000.0 / Math.max(1, cps)) * (0.6 + rnd.nextDouble() * 0.8);
-                          if (rnd.nextInt(20) == 0) interval += 150 + rnd.nextInt(250);
-                          if (r == null) {
-                              missed++;
-                          } else {
-                              float x = r.left + r.width() * (0.25f + 0.5f * rnd.nextFloat());
-                              float y = r.top + r.height() * (0.25f + 0.5f * rnd.nextFloat());
-                              Path p = new Path();
-                              p.moveTo(x, y);
-                              long dur = Math.max(10L, Math.min(25L + rnd.nextInt(30), (long) (interval * 0.8)));
-                              gb.addStroke(new GestureDescription.StrokeDescription(p, t, dur));
-                              count++;
-                              if (ch.equals(" ")) planned++;
-                          }
-                          t += (long) interval;
-                      }
-                      spaceSeen = 0;
-                      long startAt = System.currentTimeMillis();
-                      if (count > 0) {
-                          final CountDownLatch l = new CountDownLatch(1);
-                          boolean ok = dispatchGesture(gb.build(), new GestureResultCallback() {
-                              @Override public void onCompleted(GestureDescription d) { l.countDown(); }
-                              @Override public void onCancelled(GestureDescription d) { l.countDown(); }
-                          }, ui);
-                          if (ok) {
-                              try { l.await(t + 2000, TimeUnit.MILLISECONDS); } catch (InterruptedException e) {}
-                          }
-                      } else {
-                          sleepMs(t);
-                      }
-                      sleepMs(120);
-                      if (!running || gen != my) break;
-                      if (spaceSeen > planned) {
-                          running = false;
-                          toast("متوقف شد");
-                          break;
-                      }
-                      if (exp != null) {
-                          String want = exp.toString();
-                          String after = fieldText();
-                          for (int w = 0; w < 5 && after != null && !after.equals(want) && running && gen == my; w++) {
-                              sleepMs(80);
-                              after = fieldText();
-                          }
-                          if (after != null && !after.equals(want)) {
-                              ignoreUntil = System.currentTimeMillis() + 400;
-                              setFieldText(want);
-                          }
-                      }
-                      long left = t - (System.currentTimeMillis() - startAt);
-                      if (left > 0) sleepMs(left);
-                  }
-                  if (running && gen == my) {
-                      running = false;
-                      toast(missed == 0 ? "تمام شد" : "تمام شد؛ " + missed + " حرف از کیبورد پیدا نشد");
-                  }
-              }
+    private boolean isEnterName(String x) {
+        if (x.isEmpty()) return false;
+        return x.equals("enter") || x.equals("return") || x.equals("new line") || x.equals("newline")
+                || x.equals("go") || x.equals("send") || x.equals("next") || x.equals("done")
+                || x.equals("search") || x.contains("اینتر") || x.contains("خط جدید")
+                || x.contains("ارسال") || x.contains("بعدی") || x.contains("جستجو");
+    }
 
-              private Rect keyboardBounds() {
-                  List<AccessibilityWindowInfo> ws = getWindows();
-                  if (ws == null) return null;
-                  Rect best = null;
-                  long bestArea = -1;
-                  for (AccessibilityWindowInfo w : ws) {
-                      if (w.getType() != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
-                      Rect wb = new Rect();
-                      w.getBoundsInScreen(wb);
-                      long a = (long) wb.width() * wb.height();
-                      if (a > bestArea) {
-                          best = wb;
-                          bestArea = a;
-                      }
-                  }
-                  return best;
-              }
+    private void put(String k, Rect r) {
+        Rect old = keys.get(k);
+        if (old == null || r.centerY() > old.centerY()) keys.put(k, r);
+    }
 
-              private void buildKeys() {
-                  keys.clear();
-                  kbBounds = keyboardBounds();
-                  AccessibilityNodeInfo root = findKeyboardRoot();
-                  if (root != null) collect(root);
-              }
+    private Rect lookup(String ch) {
+        String k = (ch.equals(" ") || ch.equals("\n")) ? ch : norm(ch);
+        if (k.isEmpty()) return null;
+        return keys.get(k);
+    }
 
-              private void collect(AccessibilityNodeInfo n) {
-                  if (n == null) return;
-                  if (n.isVisibleToUser()) {
-                      Rect r = new Rect();
-                      n.getBoundsInScreen(r);
-                      if (r.width() > 0 && r.height() > 0) {
-                          String t = norm(n.getText());
-                          String d = norm(n.getContentDescription());
-                          if (t.equals("space") || d.equals("space") || d.equals("space key")
-                                  || t.contains("فاصله") || d.contains("فاصله")) {
-                              put(" ", r);
-                          }
-                          if (isEnterName(t) || isEnterName(d)) put("\n", r);
-                          int maxW = getResources().getDisplayMetrics().widthPixels / 3;
-                          if (r.width() <= maxW) {
-                              if (t.codePointCount(0, t.length()) == 1) put(t, r);
-                              if (d.codePointCount(0, d.length()) == 1) put(d, r);
-                          }
-                      }
-                  }
-                  for (int k = 0; k < n.getChildCount(); k++) collect(n.getChild(k));
-              }
+    private AccessibilityNodeInfo findKeyboardRoot() {
+        List<AccessibilityWindowInfo> ws = getWindows();
+        if (ws == null) return null;
+        AccessibilityNodeInfo best = null;
+        long bestArea = -1;
+        for (AccessibilityWindowInfo w : ws) {
+            if (w.getType() != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
+            Rect wb = new Rect();
+            w.getBoundsInScreen(wb);
+            long a = (long) wb.width() * wb.height();
+            AccessibilityNodeInfo r = w.getRoot();
+            if (r != null && a > bestArea) {
+                best = r;
+                bestArea = a;
+            }
+        }
+        return best;
+    }
 
-              private boolean isEnterName(String x) {
-                  if (x.isEmpty()) return false;
-                  return x.equals("enter") || x.equals("return") || x.equals("new line") || x.equals("newline")
-                          || x.equals("go") || x.equals("send") || x.equals("next") || x.equals("done")
-                          || x.equals("search") || x.contains("اینتر") || x.contains("خط جدید")
-                          || x.contains("ارسال") || x.contains("بعدی") || x.contains("جستجو");
-              }
+    private String norm(CharSequence s) {
+        if (s == null) return "";
+        return s.toString().trim().toLowerCase()
+                .replace('ي', 'ی').replace('ك', 'ک').replace("\u200c", "");
+    }
 
-              private void put(String k, Rect r) {
-                  Rect old = keys.get(k);
-                  if (old == null || r.centerY() > old.centerY()) keys.put(k, r);
-              }
+    private void tap(Rect b) {
+        float x = b.left + b.width() * (0.25f + 0.5f * rnd.nextFloat());
+        float y = b.top + b.height() * (0.25f + 0.5f * rnd.nextFloat());
+        Path p = new Path();
+        p.moveTo(x, y);
+        long dur = 40 + rnd.nextInt(60);
+        GestureDescription g = new GestureDescription.Builder()
+                .addStroke(new GestureDescription.StrokeDescription(p, 0, dur)).build();
+        final CountDownLatch l = new CountDownLatch(1);
+        boolean ok = dispatchGesture(g, new GestureResultCallback() {
+            @Override public void onCompleted(GestureDescription d) { l.countDown(); }
+            @Override public void onCancelled(GestureDescription d) { l.countDown(); }
+        }, ui);
+        if (ok) {
+            try { l.await(1, TimeUnit.SECONDS); } catch (InterruptedException e) {}
+        }
+    }
 
-              private Rect lookup(String ch) {
-                  String k = (ch.equals(" ") || ch.equals("\n")) ? ch : norm(ch);
-                  if (k.isEmpty()) return null;
-                  return keys.get(k);
-              }
+    private String fieldText() {
+        AccessibilityNodeInfo f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        if (f == null) return null;
+        CharSequence c = f.getText();
+        if (Build.VERSION.SDK_INT >= 26 && f.isShowingHintText()) c = null;
+        return c == null ? "" : c.toString();
+    }
 
-              private AccessibilityNodeInfo findKeyboardRoot() {
-                  List<AccessibilityWindowInfo> ws = getWindows();
-                  if (ws == null) return null;
-                  AccessibilityNodeInfo best = null;
-                  long bestArea = -1;
-                  for (AccessibilityWindowInfo w : ws) {
-                      if (w.getType() != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
-                      Rect wb = new Rect();
-                      w.getBoundsInScreen(wb);
-                      long a = (long) wb.width() * wb.height();
-                      AccessibilityNodeInfo r = w.getRoot();
-                      if (r != null && a > bestArea) {
-                          best = r;
-                          bestArea = a;
-                      }
-                  }
-                  return best;
-              }
+    private void setFieldText(String t) {
+        AccessibilityNodeInfo f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        if (f == null) return;
+        Bundle b = new Bundle();
+        b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, t);
+        f.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
+    }
 
-              private Rect findKey(String ch) {
-                  AccessibilityNodeInfo root = findKeyboardRoot();
-                  if (root == null) return null;
-                  return search(root, ch, null);
-              }
+    private void sleepMs(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException e) {}
+    }
 
-              private Rect search(AccessibilityNodeInfo n, String ch, Rect best) {
-                  if (n == null) return best;
-                  if (n.isVisibleToUser() && matches(n, ch)) {
-                      Rect r = new Rect();
-                      n.getBoundsInScreen(r);
-                      int maxW = getResources().getDisplayMetrics().widthPixels / 3;
-                      boolean sizeOk = ch.equals(" ") || r.width() <= maxW;
-                      if (r.width() > 0 && r.height() > 0 && sizeOk
-                              && (best == null || r.centerY() > best.centerY())) {
-                          best = r;
-                      }
-                  }
-                  for (int k = 0; k < n.getChildCount(); k++) {
-                      best = search(n.getChild(k), ch, best);
-                  }
-                  return best;
-              }
-
-              private boolean matches(AccessibilityNodeInfo n, String ch) {
-                  String t = norm(n.getText());
-                  String d = norm(n.getContentDescription());
-                  if (ch.equals(" ")) {
-                      return t.equals("space") || d.equals("space") || d.equals("space key")
-                              || t.contains("فاصله") || d.contains("فاصله");
-                  }
-                  String c = norm(ch);
-                  if (c.isEmpty()) return false;
-                  return t.equals(c) || d.equals(c);
-              }
-
-              private String norm(CharSequence s) {
-                  if (s == null) return "";
-                  return s.toString().trim().toLowerCase()
-                          .replace('ي', 'ی').replace('ك', 'ک').replace("\u200c", "");
-              }
-
-              private void tap(Rect b) {
-                  float x = b.left + b.width() * (0.25f + 0.5f * rnd.nextFloat());
-                  float y = b.top + b.height() * (0.25f + 0.5f * rnd.nextFloat());
-                  Path p = new Path();
-                  p.moveTo(x, y);
-                  long dur = 40 + rnd.nextInt(60);
-                  GestureDescription g = new GestureDescription.Builder()
-                          .addStroke(new GestureDescription.StrokeDescription(p, 0, dur)).build();
-                  final CountDownLatch l = new CountDownLatch(1);
-                  boolean ok = dispatchGesture(g, new GestureResultCallback() {
-                      @Override public void onCompleted(GestureDescription d) { l.countDown(); }
-                      @Override public void onCancelled(GestureDescription d) { l.countDown(); }
-                  }, ui);
-                  if (ok) {
-                      try { l.await(1, TimeUnit.SECONDS); } catch (InterruptedException e) {}
-                      }
-              }
-
-              private void sleepHuman(int cps) {
-                  double base = 1000.0 / Math.max(1, cps);
-                  double d = base * (0.6 + rnd.nextDouble() * 0.8);
-                  if (rnd.nextInt(20) == 0) d += 150 + rnd.nextInt(250);
-                  try { Thread.sleep((long) d); } catch (InterruptedException e) {}
-              }
-
-              private void appendText(String ch) {
-                  AccessibilityNodeInfo f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-                  if (f == null) return;
-                  CharSequence cur = f.getText();
-                  if (Build.VERSION.SDK_INT >= 26 && f.isShowingHintText()) cur = null;
-                  String s = (cur == null ? "" : cur.toString()) + ch;
-                  Bundle b = new Bundle();
-                  b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, s);
-                  f.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
-              }
-
-              private String fieldText() {
-                  AccessibilityNodeInfo f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-                  if (f == null) return null;
-                  CharSequence c = f.getText();
-                  if (Build.VERSION.SDK_INT >= 26 && f.isShowingHintText()) c = null;
-                  return c == null ? "" : c.toString();
-              }
-
-              private void setFieldText(String t) {
-                  AccessibilityNodeInfo f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-                  if (f == null) return;
-                  Bundle b = new Bundle();
-                  b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, t);
-                  f.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
-              }
-
-              private void sleepMs(long ms) {
-                  try { Thread.sleep(ms); } catch (InterruptedException e) {}
-              }
-
-              private void toast(final String m) {
-                  ui.post(new Runnable() {
-                      public void run() { Toast.makeText(TypeService.this, m, Toast.LENGTH_LONG).show(); }
-                  });
-              }
-          }
-          EOF
-
-          cat > src/main/java/com/autotyper/MainActivity.java <<'EOF'
-          package com.autotyper;
-
-          import android.app.Activity;
-          import android.content.Intent;
-          import android.os.Bundle;
-          import android.os.Handler;
-          import android.os.Looper;
-          import android.provider.Settings;
-          import android.view.Gravity;
-          import android.view.View;
-          import android.widget.Button;
-          import android.widget.EditText;
-          import android.widget.LinearLayout;
-          import android.widget.ScrollView;
-          import android.widget.SeekBar;
-          import android.widget.TextView;
-          import android.widget.Toast;
-
-          public class MainActivity extends Activity {
-              @Override protected void onCreate(Bundle b) {
-                  super.onCreate(b);
-                  ScrollView sv = new ScrollView(this);
-                  LinearLayout root = new LinearLayout(this);
-                  root.setOrientation(LinearLayout.VERTICAL);
-                  root.setPadding(40, 40, 40, 40);
-                  root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
-
-                  Button b1 = new Button(this);
-                  b1.setText("۱) روشن کردن سرویس (فقط یک بار)");
-                  b1.setOnClickListener(new View.OnClickListener() {
-                      public void onClick(View v) {
-                          startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-                      }
-                  });
-                  root.addView(b1);
-
-                  final EditText et = new EditText(this);
-                  et.setHint("متن رو اینجا بنویس");
-                  et.setMinLines(6);
-                  et.setGravity(Gravity.TOP | Gravity.START);
-                  root.addView(et);
-
-                  final TextView lbl = new TextView(this);
-                  lbl.setPadding(0, 30, 0, 0);
-                  root.addView(lbl);
-
-                  final SeekBar sb = new SeekBar(this);
-                  sb.setMax(39);
-                  sb.setProgress(9);
-                  lbl.setText("سرعت: 10 حرف در ثانیه");
-                  sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                      public void onProgressChanged(SeekBar s, int p, boolean u) {
-                          lbl.setText("سرعت: " + (p + 1) + " حرف در ثانیه");
-                      }
-                      public void onStartTrackingTouch(SeekBar s) {}
-                      public void onStopTrackingTouch(SeekBar s) {}
-                  });
-                  root.addView(sb);
-
-                  Button b2 = new Button(this);
-                  b2.setText("۲) آماده‌سازی تایپ");
-                  b2.setOnClickListener(new View.OnClickListener() {
-                      public void onClick(View v) {
-                          if (TypeService.instance == null) {
-                              Toast.makeText(MainActivity.this, "اول سرویس رو روشن کن (دکمه ۱)", Toast.LENGTH_LONG).show();
-                              return;
-                          }
-                          final String text = et.getText().toString();
-                          if (text.isEmpty()) return;
-                          TypeService.instance.arm(text, sb.getProgress() + 1);
-                          Toast.makeText(MainActivity.this,
-                                  "آماده شد. برو برنامه مقصد، کیبورد رو باز کن و دکمه فاصله رو بزن. برای توقف دوباره فاصله رو بزن",
-                                  Toast.LENGTH_LONG).show();
-                      }
-                  });
-                  root.addView(b2);
-
-                  TextView tip = new TextView(this);
-                  tip.setPadding(0, 30, 0, 0);
-                  tip.setText("شروع و توقف: دکمه فاصله کیبورد در برنامه مقصد. (دکمه کم‌کردن صدا هم متوقف می‌کنه)");
-                  root.addView(tip);
-
-                  sv.addView(root);
-                  setContentView(sv);
-              }
-          }
-          EOF
-      - name: Build
-        run: gradle assembleDebug --no-daemon
-      - name: Publish APK
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create "v${{ github.run_number }}" build/outputs/apk/debug/*.apk --title "AutoTyper v${{ github.run_number }}" --notes "APK"
-          
-                  
+    private void toast(final String m) {
+        ui.post(new Runnable() {
+            public void run() { Toast.makeText(TypeService.this, m, Toast.LENGTH_LONG).show(); }
+        });
+    }
+}
