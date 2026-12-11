@@ -542,6 +542,6 @@ jobs:
      EOF
   - run: gradle assembleDebug --no-daemon
   - run: gh release create "v${{ github.run_number }}" build/outputs/apk/debug/*.apk --title "AutoTyper v${{ github.run_number }}" --notes APK
- env:
+    env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 # END
