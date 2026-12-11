@@ -43,6 +43,7 @@ jobs:
      cat > src/main/AndroidManifest.xml <<'EOF'
      <?xml version="1.0" encoding="utf-8"?>
      <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+         <uses-permission android:name="android.permission.WAKE_LOCK" />
          <application android:label="AutoTyper" android:theme="@android:style/Theme.Material.Light">
              <activity android:name=".MainActivity" android:exported="true">
                  <intent-filter>
@@ -102,6 +103,7 @@ jobs:
      Handler ui = new Handler(Looper.getMainLooper());
      volatile String armedText = null;
      volatile int armedCps = 6;
+     volatile long armedMs = 0;
      volatile int spaceSeen = 0;
      Rect kbBounds = null;
      volatile long ignoreUntil = 0;
@@ -128,7 +130,7 @@ jobs:
      } else if (armedText != null) {
      String tx = armedText;
      armedText = null;
-     startTyping(tx, armedCps);
+     startTyping(tx, armedCps, armedMs);
      }
      }
      public void onInterrupt() { running = false; }
@@ -142,21 +144,35 @@ jobs:
      }
      return false;
      }
-     void arm(String text, int cps) {
+     void arm(String text, int cps, long ms) {
      running = false;
      gen++;
      armedText = text;
      armedCps = cps;
+     armedMs = ms;
      }
-     void startTyping(String text, int cps) {
+     void startTyping(String text, int cps, long ms) {
      int my = ++gen;
      ignoreUntil = System.currentTimeMillis() + 600;
      running = true;
      new Thread(new Runnable() {
-     public void run() { typeAll(text, cps, my); }
+     public void run() { typeAll(text, cps, ms, my); }
      }).start();
      }
-     void typeAll(String text, int cps, int my) {
+     void typeAll(String text, int cps, long ms, int my) {
+     PowerManager.WakeLock wl = null;
+     try {
+     PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+     wl = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "autotyper:typing");
+     wl.acquire(ms > 0 ? ms + 600000L : 3600000L);
+     } catch (Exception e) {}
+     try {
+     typeBody(text, cps, ms, my);
+     } finally {
+     try { if (wl != null && wl.isHeld()) wl.release(); } catch (Exception e) {}
+     }
+     }
+     void typeBody(String text, int cps, long ms, int my) {
      if (findKeyboardRoot() == null) {
      toast("کیبورد باز نیست. روی کادر متن بزن تا کیبورد بیاد");
      running = false;
@@ -164,6 +180,7 @@ jobs:
      }
      sleepMs(400);
      buildKeys();
+     long t0 = System.currentTimeMillis();
      String base = fieldText();
      StringBuilder exp = base == null ? null : new StringBuilder(base);
      int maxStrokes = Math.min(12, GestureDescription.getMaxStrokeCount());
@@ -184,8 +201,10 @@ jobs:
      Rect sampleRect = null;
      while (i < text.length() && count < maxStrokes && t < 1200) {
      int cp = text.codePointAt(i);
-     i += Character.charCount(cp);
      String ch = new String(Character.toChars(cp));
+     boolean digit = isDigit(ch);
+     if (digit && count > 0) break;
+     i += Character.charCount(cp);
      if (ch.equals("\r")) continue;
      if (exp != null) exp.append(ch);
      Rect r = lookup(ch);
@@ -194,7 +213,13 @@ jobs:
      rebuilt = true;
      r = lookup(ch);
      }
-     double interval = (1000.0 / Math.max(1, cps)) * (0.6 + rnd.nextDouble() * 0.8);
+     double bs = 1000.0 / Math.max(1, cps);
+     if (ms > 0) {
+     long remMs = ms - (System.currentTimeMillis() - t0) - t;
+     long remCh = text.length() - i + 1;
+     bs = Math.max(50.0, (double) remMs / Math.max(1L, remCh));
+     }
+     double interval = bs * (0.6 + rnd.nextDouble() * 0.8);
      if (rnd.nextInt(20) == 0) interval += 150 + rnd.nextInt(250);
      if (interval < 50.0) interval = 50.0;
      if (r == null) {
@@ -206,7 +231,11 @@ jobs:
      Path p = new Path();
      p.moveTo(x, y);
      long dur = Math.max(15L, Math.min(25L + rnd.nextInt(30), (long) (interval * 0.7)));
-     if (!ch.equals(" ") && !ch.equals("\n")) {
+     if (digit) {
+     dur = 560 + rnd.nextInt(120);
+     if (interval < dur + 80) interval = dur + 80;
+     }
+     if (!digit && !ch.equals(" ") && !ch.equals("\n")) {
      sampleCh = ch;
      sampleRect = r;
      }
@@ -342,7 +371,19 @@ jobs:
      Rect old = keys.get(k);
      if (old == null || r.centerY() > old.centerY()) keys.put(k, r);
      }
+     boolean isDigit(String ch) {
+     if (ch.length() != 1) return false;
+     char c = ch.charAt(0);
+     return (c >= '0' && c <= '9') || (c >= '\u06F0' && c <= '\u06F9') || (c >= '\u0660' && c <= '\u0669');
+     }
+     String pd(String ch) {
+     return String.valueOf((char) ('\u06F0' + Character.getNumericValue(ch.charAt(0))));
+     }
      Rect lookup(String ch) {
+     if (isDigit(ch)) {
+     Rect d = keys.get(pd(ch));
+     return d != null ? d : keys.get(ch);
+     }
      String k = (ch.equals(" ") || ch.equals("\n")) ? ch : norm(ch);
      if (k.isEmpty()) return null;
      return keys.get(k);
@@ -455,6 +496,22 @@ jobs:
      public void onStopTrackingTouch(SeekBar s) {}
      });
      root.addView(sb);
+     TextView dl = new TextView(this);
+     dl.setPadding(0, 30, 0, 0);
+     dl.setText("زمان کل: خاموش (با سرعت بالا تایپ می‌شه)");
+     root.addView(dl);
+     SeekBar ds = new SeekBar(this);
+     ds.setMax(11);
+     ds.setProgress(0);
+     ds.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+     public void onProgressChanged(SeekBar s, int p, boolean u) {
+     dl.setText(p == 0 ? "زمان کل: خاموش (با سرعت بالا تایپ می‌شه)"
+     : "زمان کل: " + (10 + 5 * (p - 1)) + " دقیقه (سرعت خودکار تنظیم می‌شه)");
+     }
+     public void onStartTrackingTouch(SeekBar s) {}
+     public void onStopTrackingTouch(SeekBar s) {}
+     });
+     root.addView(ds);
      Button b2 = new Button(this);
      b2.setText("۲) آماده‌سازی تایپ");
      b2.setOnClickListener(new View.OnClickListener() {
@@ -465,7 +522,9 @@ jobs:
      }
      String text = et.getText().toString();
      if (text.isEmpty()) return;
-     TypeService.instance.arm(text, sb.getProgress() + 1);
+     int dp = ds.getProgress();
+     long ms = dp == 0 ? 0L : (10L + 5L * (dp - 1)) * 60000L;
+     TypeService.instance.arm(text, sb.getProgress() + 1, ms);
      Toast.makeText(MainActivity.this,
      "آماده شد. برو برنامه مقصد، کیبورد رو باز کن و دکمه فاصله رو بزن. برای توقف دوباره فاصله رو بزن",
      Toast.LENGTH_LONG).show();
@@ -483,6 +542,6 @@ jobs:
      EOF
   - run: gradle assembleDebug --no-daemon
   - run: gh release create "v${{ github.run_number }}" build/outputs/apk/debug/*.apk --title "AutoTyper v${{ github.run_number }}" --notes APK
-    env:
+ env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 # END
