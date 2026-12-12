@@ -12,534 +12,101 @@ jobs:
   - uses: gradle/actions/setup-gradle@v3
     with: {gradle-version: '8.5'}
   - run: |
-     mkdir -p src/main/java/com/autotyper src/main/res/xml src/main/res/values
-     cat > settings.gradle <<'EOF'
-     pluginManagement {
-         repositories { google(); mavenCentral(); gradlePluginPortal() }
-     }
-     dependencyResolutionManagement {
-         repositories { google(); mavenCentral() }
-     }
-     rootProject.name = "AutoTyper"
-     EOF
-     cat > build.gradle <<'EOF'
-     plugins { id 'com.android.application' version '8.2.2' }
-     android {
-         namespace 'com.autotyper'
-         compileSdk 34
-         defaultConfig {
-             applicationId "com.autotyper"
-             minSdk 24
-             targetSdk 34
-             versionCode 1
-             versionName "1.0"
-         }
-         compileOptions {
-             sourceCompatibility JavaVersion.VERSION_17
-             targetCompatibility JavaVersion.VERSION_17
-         }
-     }
-     EOF
-     cat > src/main/AndroidManifest.xml <<'EOF'
-     <?xml version="1.0" encoding="utf-8"?>
-     <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-         <uses-permission android:name="android.permission.WAKE_LOCK" />
-         <application android:label="AutoTyper" android:theme="@android:style/Theme.Material.Light">
-             <activity android:name=".MainActivity" android:exported="true">
-                 <intent-filter>
-                     <action android:name="android.intent.action.MAIN" />
-                     <category android:name="android.intent.category.LAUNCHER" />
-                 </intent-filter>
-             </activity>
-             <service
-                 android:name=".TypeService"
-                 android:exported="true"
-                 android:label="AutoTyper"
-                 android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-                 <intent-filter>
-                     <action android:name="android.accessibilityservice.AccessibilityService" />
-                 </intent-filter>
-                 <meta-data
-                     android:name="android.accessibilityservice"
-                     android:resource="@xml/accessibility_config" />
-             </service>
-         </application>
-     </manifest>
-     EOF
-     cat > src/main/res/values/strings.xml <<'EOF'
-     <?xml version="1.0" encoding="utf-8"?>
-     <resources>
-         <string name="desc">لمس خودکار حروف کیبورد برای تایپ متن</string>
-     </resources>
-     EOF
-     cat > src/main/res/xml/accessibility_config.xml <<'EOF'
-     <?xml version="1.0" encoding="utf-8"?>
-     <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-         android:accessibilityEventTypes="typeViewTextChanged"
-         android:accessibilityFeedbackType="feedbackGeneric"
-         android:accessibilityFlags="flagRetrieveInteractiveWindows|flagRequestFilterKeyEvents|flagIncludeNotImportantViews"
-         android:canRetrieveWindowContent="true"
-         android:canPerformGestures="true"
-         android:canRequestFilterKeyEvents="true"
-         android:notificationTimeout="100"
-         android:description="@string/desc" />
-     EOF
-     cat > src/main/java/com/autotyper/TypeService.java <<'EOF'
-     package com.autotyper;
-     import android.accessibilityservice.*;
-     import android.content.Intent;
-     import android.graphics.*;
-     import android.os.*;
-     import android.view.*;
-     import android.view.accessibility.*;
-     import android.widget.Toast;
-     import java.util.*;
-     import java.util.concurrent.*;
-     public class TypeService extends AccessibilityService {
-     static volatile TypeService instance;
-     volatile boolean running = false;
-     volatile int gen = 0;
-     Random rnd = new Random();
-     Handler ui = new Handler(Looper.getMainLooper());
-     volatile String armedText = null;
-     volatile int armedCps = 6;
-     volatile long armedMs = 0;
-     volatile int spaceSeen = 0;
-     Rect kbBounds = null;
-     volatile long ignoreUntil = 0;
-     Map<String, Rect> keys = new HashMap<String, Rect>();
-     protected void onServiceConnected() { instance = this; }
-     public boolean onUnbind(Intent i) {
-     running = false;
-     instance = null;
-     return super.onUnbind(i);
-     }
-     public void onAccessibilityEvent(AccessibilityEvent e) {
-     if (e.getEventType() != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return;
-     CharSequence pkg = e.getPackageName();
-     if (pkg != null && pkg.toString().equals("com.autotyper")) return;
-     if (e.getAddedCount() != 1 || e.getRemovedCount() != 0) return;
-     List<CharSequence> tl = e.getText();
-     if (tl == null || tl.isEmpty()) return;
-     CharSequence t = tl.get(0);
-     int idx = e.getFromIndex();
-     if (t == null || idx < 0 || idx >= t.length() || t.charAt(idx) != ' ') return;
-     if (System.currentTimeMillis() < ignoreUntil) return;
-     if (running) {
-     spaceSeen++;
-     } else if (armedText != null) {
-     String tx = armedText;
-     armedText = null;
-     startTyping(tx, armedCps, armedMs);
-     }
-     }
-     public void onInterrupt() { running = false; }
-     protected boolean onKeyEvent(KeyEvent ev) {
-     if (running && ev.getKeyCode() == KeyEvent.KEYCODE_VOLUME_DOWN) {
-     if (ev.getAction() == KeyEvent.ACTION_DOWN) {
-     running = false;
-     toast("متوقف شد");
-     }
-     return true;
-     }
-     return false;
-     }
-     void arm(String text, int cps, long ms) {
-     running = false;
-     gen++;
-     armedText = text;
-     armedCps = cps;
-     armedMs = ms;
-     }
-     void startTyping(String text, int cps, long ms) {
-     int my = ++gen;
-     ignoreUntil = System.currentTimeMillis() + 600;
-     running = true;
-     new Thread(new Runnable() {
-     public void run() { typeAll(text, cps, ms, my); }
-     }).start();
-     }
-     void typeAll(String text, int cps, long ms, int my) {
-     PowerManager.WakeLock wl = null;
-     try {
-     PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-     wl = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "autotyper:typing");
-     wl.acquire(ms > 0 ? ms + 600000L : 3600000L);
-     } catch (Exception e) {}
-     try {
-     typeBody(text, cps, ms, my);
-     } finally {
-     try { if (wl != null && wl.isHeld()) wl.release(); } catch (Exception e) {}
-     }
-     }
-     void typeBody(String text, int cps, long ms, int my) {
-     if (findKeyboardRoot() == null) {
-     toast("کیبورد باز نیست. روی کادر متن بزن تا کیبورد بیاد");
-     running = false;
-     return;
-     }
-     sleepMs(400);
-     buildKeys();
-     long t0 = System.currentTimeMillis();
-     String base = fieldText();
-     StringBuilder exp = base == null ? null : new StringBuilder(base);
-     int maxStrokes = Math.min(12, GestureDescription.getMaxStrokeCount());
-     int i = 0, missed = 0;
-     while (i < text.length() && running && gen == my) {
-     Rect nb = keyboardBounds();
-     if (nb == null) {
-     running = false;
-     toast("کیبورد بسته شد؛ تایپ متوقف شد");
-     break;
-     }
-     if (!nb.equals(kbBounds)) buildKeys();
-     GestureDescription.Builder gb = new GestureDescription.Builder();
-     int count = 0, planned = 0;
-     long t = 0;
-     boolean rebuilt = false;
-     String sampleCh = null;
-     Rect sampleRect = null;
-     while (i < text.length() && count < maxStrokes && t < 1200) {
-     int cp = text.codePointAt(i);
-     String ch = new String(Character.toChars(cp));
-     boolean digit = isDigit(ch);
-     if (digit && count > 0) break;
-     i += Character.charCount(cp);
-     if (ch.equals("\r")) continue;
-     if (exp != null) exp.append(ch);
-     Rect r = lookup(ch);
-     if (r == null && !rebuilt) {
-     buildKeys();
-     rebuilt = true;
-     r = lookup(ch);
-     }
-     double bs = 1000.0 / Math.max(1, cps);
-     if (ms > 0) {
-     long remMs = ms - (System.currentTimeMillis() - t0) - t;
-     long remCh = text.length() - i + 1;
-     bs = Math.max(50.0, (double) remMs / Math.max(1L, remCh));
-     }
-     double interval = bs * (0.6 + rnd.nextDouble() * 0.8);
-     if (rnd.nextInt(20) == 0) interval += 150 + rnd.nextInt(250);
-     if (interval < 50.0) interval = 50.0;
-     if (r == null) {
-     missed++;
-     } else {
-     float fx = ch.equals(" ") ? (0.35f + 0.3f * rnd.nextFloat()) : (0.25f + 0.5f * rnd.nextFloat());
-     float x = r.left + r.width() * fx;
-     float y = r.top + r.height() * (0.25f + 0.5f * rnd.nextFloat());
-     Path p = new Path();
-     p.moveTo(x, y);
-     long dur = Math.max(15L, Math.min(25L + rnd.nextInt(30), (long) (interval * 0.7)));
-     if (digit) {
-     dur = 560 + rnd.nextInt(120);
-     if (interval < dur + 80) interval = dur + 80;
-     }
-     if (!digit && !ch.equals(" ") && !ch.equals("\n")) {
-     sampleCh = ch;
-     sampleRect = r;
-     }
-     gb.addStroke(new GestureDescription.StrokeDescription(p, t, dur));
-     count++;
-     if (ch.equals(" ")) planned++;
-     }
-     t += (long) interval;
-     }
-     spaceSeen = 0;
-     long startAt = System.currentTimeMillis();
-     if (count > 0) {
-     CountDownLatch l = new CountDownLatch(1);
-     boolean ok = dispatchGesture(gb.build(), new GestureResultCallback() {
-     public void onCompleted(GestureDescription d) { l.countDown(); }
-     public void onCancelled(GestureDescription d) { l.countDown(); }
-     }, ui);
-     if (ok) {
-     try { l.await(t + 2000, TimeUnit.MILLISECONDS); } catch (InterruptedException e) {}
-     }
-     } else {
-     sleepMs(t);
-     }
-     sleepMs(120);
-     if (!running || gen != my) break;
-     if (spaceSeen > planned) {
-     running = false;
-     toast("متوقف شد");
-     break;
-     }
-     if (exp != null) {
-     String want = exp.toString();
-     String after = fieldText();
-     for (int w = 0; w < 5 && after != null && !after.equals(want) && running && gen == my; w++) {
-     sleepMs(80);
-     after = fieldText();
-     }
-     if (after != null && !after.equals(want)) {
-     ignoreUntil = System.currentTimeMillis() + 400;
-     setFieldText(want);
-     }
-     }
-     if (sampleCh != null && !layoutOk(sampleCh, sampleRect)) {
-     buildKeys();
-     recover(sampleCh);
-     }
-     long left = t - (System.currentTimeMillis() - startAt);
-     if (left > 0) sleepMs(left);
-     }
-     if (running && gen == my) {
-     running = false;
-     toast(missed == 0 ? "تمام شد" : "تمام شد؛ " + missed + " حرف از کیبورد پیدا نشد");
-     }
-     }
-     boolean layoutOk(String ch, Rect expected) {
-     AccessibilityNodeInfo root = findKeyboardRoot();
-     if (root == null) return false;
-     List<AccessibilityNodeInfo> l = root.findAccessibilityNodeInfosByText(ch);
-     if (l == null) return false;
-     for (AccessibilityNodeInfo n : l) {
-     Rect b = new Rect();
-     n.getBoundsInScreen(b);
-     if (b.equals(expected)) return true;
-     }
-     return false;
-     }
-     void recover(String ch) {
-     for (int k = 0; k < 2 && lookup(ch) == null; k++) {
-     Rect g = keys.get("globe");
-     if (g == null) return;
-     tap(g);
-     sleepMs(400);
-     buildKeys();
-     }
-     }
-     Rect keyboardBounds() {
-     List<AccessibilityWindowInfo> ws = getWindows();
-     if (ws == null) return null;
-     Rect best = null;
-     long bestArea = -1;
-     for (AccessibilityWindowInfo w : ws) {
-     if (w.getType() != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
-     Rect wb = new Rect();
-     w.getBoundsInScreen(wb);
-     long a = (long) wb.width() * wb.height();
-     if (a > bestArea) {
-     best = wb;
-     bestArea = a;
-     }
-     }
-     return best;
-     }
-     void buildKeys() {
-     keys.clear();
-     kbBounds = keyboardBounds();
-     AccessibilityNodeInfo root = findKeyboardRoot();
-     if (root != null) collect(root);
-     }
-     void collect(AccessibilityNodeInfo n) {
-     if (n == null) return;
-     if (n.isVisibleToUser()) {
-     Rect r = new Rect();
-     n.getBoundsInScreen(r);
-     if (r.width() > 0 && r.height() > 0) {
-     String t = norm(n.getText());
-     String d = norm(n.getContentDescription());
-     if (t.equals("space") || d.equals("space") || d.equals("space key")
-     || t.contains("فاصله") || d.contains("فاصله")) {
-     put(" ", r);
-     }
-     if (isEnterName(t) || isEnterName(d)) put("\n", r);
-     if (d.contains("language") || d.contains("زبان") || d.contains("globe")
-     || d.contains("switch keyboard") || d.contains("next keyboard")) {
-     put("globe", r);
-     }
-     int maxW = getResources().getDisplayMetrics().widthPixels / 3;
-     if (r.width() <= maxW) {
-     if (t.codePointCount(0, t.length()) == 1) put(t, r);
-     if (d.codePointCount(0, d.length()) == 1) put(d, r);
-     }
-     }
-     }
-     for (int k = 0; k < n.getChildCount(); k++) collect(n.getChild(k));
-     }
-     boolean isEnterName(String x) {
-     if (x.isEmpty()) return false;
-     return x.equals("enter") || x.equals("return") || x.equals("new line") || x.equals("newline")
-     || x.equals("go") || x.equals("send") || x.equals("next") || x.equals("done")
-     || x.equals("search") || x.contains("اینتر") || x.contains("خط جدید")
-     || x.contains("ارسال") || x.contains("بعدی") || x.contains("جستجو");
-     }
-     void put(String k, Rect r) {
-     Rect old = keys.get(k);
-     if (old == null || r.centerY() > old.centerY()) keys.put(k, r);
-     }
-     boolean isDigit(String ch) {
-     if (ch.length() != 1) return false;
-     char c = ch.charAt(0);
-     return (c >= '0' && c <= '9') || (c >= '\u06F0' && c <= '\u06F9') || (c >= '\u0660' && c <= '\u0669');
-     }
-     String pd(String ch) {
-     return String.valueOf((char) ('\u06F0' + Character.getNumericValue(ch.charAt(0))));
-     }
-     Rect lookup(String ch) {
-     if (isDigit(ch)) {
-     Rect d = keys.get(pd(ch));
-     return d != null ? d : keys.get(ch);
-     }
-     String k = (ch.equals(" ") || ch.equals("\n")) ? ch : norm(ch);
-     if (k.isEmpty()) return null;
-     return keys.get(k);
-     }
-     AccessibilityNodeInfo findKeyboardRoot() {
-     List<AccessibilityWindowInfo> ws = getWindows();
-     if (ws == null) return null;
-     AccessibilityNodeInfo best = null;
-     long bestArea = -1;
-     for (AccessibilityWindowInfo w : ws) {
-     if (w.getType() != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
-     Rect wb = new Rect();
-     w.getBoundsInScreen(wb);
-     long a = (long) wb.width() * wb.height();
-     AccessibilityNodeInfo r = w.getRoot();
-     if (r != null && a > bestArea) {
-     best = r;
-     bestArea = a;
-     }
-     }
-     return best;
-     }
-     String norm(CharSequence s) {
-     if (s == null) return "";
-     return s.toString().trim().toLowerCase()
-     .replace('ي', 'ی').replace('ك', 'ک').replace("\u200c", "");
-     }
-     void tap(Rect b) {
-     float x = b.left + b.width() * (0.25f + 0.5f * rnd.nextFloat());
-     float y = b.top + b.height() * (0.25f + 0.5f * rnd.nextFloat());
-     Path p = new Path();
-     p.moveTo(x, y);
-     long dur = 40 + rnd.nextInt(60);
-     GestureDescription g = new GestureDescription.Builder()
-     .addStroke(new GestureDescription.StrokeDescription(p, 0, dur)).build();
-     CountDownLatch l = new CountDownLatch(1);
-     boolean ok = dispatchGesture(g, new GestureResultCallback() {
-     public void onCompleted(GestureDescription d) { l.countDown(); }
-     public void onCancelled(GestureDescription d) { l.countDown(); }
-     }, ui);
-     if (ok) {
-     try { l.await(1, TimeUnit.SECONDS); } catch (InterruptedException e) {}
-     }
-     }
-     String fieldText() {
-     AccessibilityNodeInfo f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-     if (f == null) return null;
-     CharSequence c = f.getText();
-     if (Build.VERSION.SDK_INT >= 26 && f.isShowingHintText()) c = null;
-     return c == null ? "" : c.toString();
-     }
-     void setFieldText(String t) {
-     AccessibilityNodeInfo f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-     if (f == null) return;
-     Bundle b = new Bundle();
-     b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, t);
-     f.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
-     }
-     void sleepMs(long ms) {
-     try { Thread.sleep(ms); } catch (InterruptedException e) {}
-     }
-     void toast(String m) {
-     ui.post(new Runnable() {
-     public void run() { Toast.makeText(TypeService.this, m, Toast.LENGTH_LONG).show(); }
-     });
-     }
-     }
-     EOF
-     cat > src/main/java/com/autotyper/MainActivity.java <<'EOF'
-     package com.autotyper;
-     import android.app.Activity;
-     import android.content.Intent;
-     import android.os.*;
-     import android.provider.Settings;
-     import android.view.*;
-     import android.widget.*;
-     public class MainActivity extends Activity {
-     protected void onCreate(Bundle b) {
-     super.onCreate(b);
-     ScrollView sv = new ScrollView(this);
-     LinearLayout root = new LinearLayout(this);
-     root.setOrientation(LinearLayout.VERTICAL);
-     root.setPadding(40, 40, 40, 40);
-     root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
-     Button b1 = new Button(this);
-     b1.setText("۱) روشن کردن سرویس (فقط یک بار)");
-     b1.setOnClickListener(new View.OnClickListener() {
-     public void onClick(View v) {
-     startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-     }
-     });
-     root.addView(b1);
-     EditText et = new EditText(this);
-     et.setHint("متن رو اینجا بنویس");
-     et.setMinLines(6);
-     et.setGravity(Gravity.TOP | Gravity.START);
-     root.addView(et);
-     TextView lbl = new TextView(this);
-     lbl.setPadding(0, 30, 0, 0);
-     root.addView(lbl);
-     SeekBar sb = new SeekBar(this);
-     sb.setMax(24);
-     sb.setProgress(9);
-     lbl.setText("سرعت: 10 حرف در ثانیه");
-     sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-     public void onProgressChanged(SeekBar s, int p, boolean u) {
-     lbl.setText("سرعت: " + (p + 1) + " حرف در ثانیه");
-     }
-     public void onStartTrackingTouch(SeekBar s) {}
-     public void onStopTrackingTouch(SeekBar s) {}
-     });
-     root.addView(sb);
-     TextView dl = new TextView(this);
-     dl.setPadding(0, 30, 0, 0);
-     dl.setText("زمان کل: خاموش (با سرعت بالا تایپ می‌شه)");
-     root.addView(dl);
-     SeekBar ds = new SeekBar(this);
-     ds.setMax(11);
-     ds.setProgress(0);
-     ds.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-     public void onProgressChanged(SeekBar s, int p, boolean u) {
-     dl.setText(p == 0 ? "زمان کل: خاموش (با سرعت بالا تایپ می‌شه)"
-     : "زمان کل: " + (10 + 5 * (p - 1)) + " دقیقه (سرعت خودکار تنظیم می‌شه)");
-     }
-     public void onStartTrackingTouch(SeekBar s) {}
-     public void onStopTrackingTouch(SeekBar s) {}
-     });
-     root.addView(ds);
-     Button b2 = new Button(this);
-     b2.setText("۲) آماده‌سازی تایپ");
-     b2.setOnClickListener(new View.OnClickListener() {
-     public void onClick(View v) {
-     if (TypeService.instance == null) {
-     Toast.makeText(MainActivity.this, "اول سرویس رو روشن کن (دکمه ۱)", Toast.LENGTH_LONG).show();
-     return;
-     }
-     String text = et.getText().toString();
-     if (text.isEmpty()) return;
-     int dp = ds.getProgress();
-     long ms = dp == 0 ? 0L : (10L + 5L * (dp - 1)) * 60000L;
-     TypeService.instance.arm(text, sb.getProgress() + 1, ms);
-     Toast.makeText(MainActivity.this,
-     "آماده شد. برو برنامه مقصد، کیبورد رو باز کن و دکمه فاصله رو بزن. برای توقف دوباره فاصله رو بزن",
-     Toast.LENGTH_LONG).show();
-     }
-     });
-     root.addView(b2);
-     TextView tip = new TextView(this);
-     tip.setPadding(0, 30, 0, 0);
-     tip.setText("شروع و توقف: دکمه فاصله کیبورد در برنامه مقصد. (دکمه کم‌کردن صدا هم متوقف می‌کنه)");
-     root.addView(tip);
-     sv.addView(root);
-     setContentView(sv);
-     }
-     }
-     EOF
+     base64 -d <<'B64' | tar xz
+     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
+     B64
   - run: gradle assembleDebug --no-daemon
   - run: gh release create "v${{ github.run_number }}" build/outputs/apk/debug/*.apk --title "AutoTyper v${{ github.run_number }}" --notes APK
     env:
